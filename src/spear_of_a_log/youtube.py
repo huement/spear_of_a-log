@@ -1,12 +1,75 @@
-import os
 import re
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 from youtube_transcript_api import YouTubeTranscriptApi
 from textual.containers import Horizontal
 from textual.widgets import Checkbox, Input, Label, Select, TabPane
 
-from spear_of_a_log.auth import BROWSER_OPTIONS, NO_BROWSER
+from spear_of_a_log.auth import (
+    BROWSER_OPTIONS,
+    NO_BROWSER,
+    check_cookie_file,
+    grab_browser_cookies,
+)
+from spear_of_a_log.runtime import challenge_args
+
+# Kept for hosts that embed Spear (e.g. PyWocky's Spear pane).
+YT_BROWSER_OPTIONS = BROWSER_OPTIONS
+
+AUTH_HINT = (
+    "Tip: age-restricted / sign-in / members-only videos need cookies. "
+    "Pick the browser you're signed in to YouTube with, or set a cookies.txt path "
+    "(export it from a private window, then close that window)."
+)
+
+_AUTH_ERROR_NEEDLES = (
+    "sign in to confirm",
+    "login required",
+    "confirm your age",
+    "age-restricted",
+    "age restricted",
+    "cookies are no longer valid",
+    "members-only",
+    "join this channel",
+    "private video",
+    "inappropriate for some users",
+)
+
+
+def looks_like_auth_error(text: str) -> bool:
+    """True when yt-dlp output suggests sign-in / age-gate / cookie issues."""
+    lower = text.lower()
+    return any(needle in lower for needle in _AUTH_ERROR_NEEDLES)
+
+
+def append_ytdlp_cookie_args(
+    cmd: List[str],
+    cookies_file: str = "",
+    browser: str = NO_BROWSER,
+) -> str:
+    """Append yt-dlp login + JS-challenge args to `cmd`; return a status message.
+
+    A browser choice wins: its YouTube cookies are grabbed fresh into
+    .cookies/ (YouTube rotates them, so an old export goes stale). Otherwise a
+    cookies.txt path is validated and used. Blocking: call via asyncio.to_thread
+    from async code, since macOS may show a Keychain prompt.
+    """
+    cmd.extend(challenge_args())
+    browser = (browser or NO_BROWSER).strip().lower()
+    if browser != NO_BROWSER:
+        result = grab_browser_cookies(browser)
+        if result.ok and result.cookie_file:
+            cmd.extend(["--cookies", str(result.cookie_file)])
+            return result.message
+        # Let yt-dlp try directly as a last resort.
+        cmd.extend(["--cookies-from-browser", browser])
+        return result.message
+    if (cookies_file or "").strip():
+        result = check_cookie_file(cookies_file)
+        if result.ok and result.cookie_file:
+            cmd.extend(["--cookies", str(result.cookie_file)])
+        return result.message
+    return "No login set: only public videos will work."
 
 
 def extract_video_id(url: str) -> Optional[str]:

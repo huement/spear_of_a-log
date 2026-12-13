@@ -10,7 +10,7 @@ requires-python = ">=3.14"
 dependencies = [
     "textual>=0.40.0",
     "youtube-transcript-api>=1.2.4",
-    "yt-dlp>=2026.8.19",
+    "yt-dlp[default,deno]>=2026.12.12",
 ]
 
 [project.scripts]

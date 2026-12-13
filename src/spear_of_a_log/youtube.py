@@ -6,6 +6,8 @@ from youtube_transcript_api import YouTubeTranscriptApi
 from textual.containers import Horizontal
 from textual.widgets import Checkbox, Input, Label, Select, TabPane
 
+from spear_of_a_log.auth import BROWSER_OPTIONS, NO_BROWSER
+
 
 def extract_video_id(url: str) -> Optional[str]:
     """Extracts YouTube 11-character video ID from various URL formats."""
@@ -78,8 +80,14 @@ def download_and_filter_transcript(
         return False, f"Failed to write transcript file: {str(e)}"
 
 
-def compose_youtube_tab(last_yt_url: str = "") -> TabPane:
+def compose_youtube_tab(
+    last_yt_url: str = "",
+    auth_browser: str = NO_BROWSER,
+    cookies_file: str = "",
+) -> TabPane:
     """Generates the YouTube UI Tab Pane."""
+    if auth_browser not in {value for _, value in BROWSER_OPTIONS}:
+        auth_browser = NO_BROWSER
     return TabPane(
         "YOUTUBE",
         Label("YouTube Video URL:", classes="field-label"),
@@ -88,6 +96,32 @@ def compose_youtube_tab(last_yt_url: str = "") -> TabPane:
             placeholder="https://www.youtube.com/watch?v=...",
             id="yt-url-input",
         ),
+        # Login: pick a browser to grab cookies from, OR point at a cookies.txt
+        Horizontal(
+            Horizontal(
+                Label("Auth:", classes="half-label"),
+                Select(
+                    options=BROWSER_OPTIONS,
+                    value=auth_browser,
+                    id="yt-auth-browser",
+                    classes="half-widget",
+                    allow_blank=False,
+                ),
+                classes="half",
+            ),
+            Horizontal(
+                Label("Cookies:", classes="half-label"),
+                Input(
+                    value=cookies_file,
+                    placeholder="~/Downloads/cookies.txt",
+                    id="yt-cookies-file",
+                    classes="half-widget",
+                ),
+                classes="half",
+            ),
+            classes="row-half",
+        ),
+        Label("Login: none (public videos only)", id="yt-auth-status", classes="auth-status"),
         Horizontal(
             Label("Recode Video:", classes="col-label"),
             Checkbox(value=True, id="yt-recode-chk", classes="col-widget"),
@@ -135,14 +169,14 @@ def compose_youtube_tab(last_yt_url: str = "") -> TabPane:
             ),
             classes="row-3col",
         ),
-        Label("Start Time (HH : MM : SS) - [Leave blank for FULL video]:", classes="field-label"),
+        Label("Start Time (HH : MM : SS) - \\[Leave blank for FULL video]:", classes="field-label"),
         Horizontal(
             Input(value="", placeholder="HH", id="yt-start-h", classes="time-input", max_length=2),
             Input(value="", placeholder="MM", id="yt-start-m", classes="time-input", max_length=2),
             Input(value="", placeholder="SS", id="yt-start-s", classes="time-input", max_length=2),
             classes="time-container",
         ),
-        Label("End Time (HH : MM : SS) - [Leave blank for FULL video]:", classes="field-label"),
+        Label("End Time (HH : MM : SS) - \\[Leave blank for FULL video]:", classes="field-label"),
         Horizontal(
             Input(value="", placeholder="HH", id="yt-end-h", classes="time-input", max_length=2),
             Input(value="", placeholder="MM", id="yt-end-m", classes="time-input", max_length=2),

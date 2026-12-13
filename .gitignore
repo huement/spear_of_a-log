@@ -22,3 +22,6 @@ ADOBE_EXTENSION
 
 .DS_Store
 **/.DS_Store
+# Exported YouTube login cookies (never commit these)
+.cookies/
+cookies*.txt

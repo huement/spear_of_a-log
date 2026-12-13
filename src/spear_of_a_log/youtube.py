@@ -1,10 +1,75 @@
-import os
 import re
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 from youtube_transcript_api import YouTubeTranscriptApi
 from textual.containers import Horizontal
 from textual.widgets import Checkbox, Input, Label, Select, TabPane
+
+from spear_of_a_log.auth import (
+    BROWSER_OPTIONS,
+    NO_BROWSER,
+    check_cookie_file,
+    grab_browser_cookies,
+)
+from spear_of_a_log.runtime import challenge_args
+
+# Kept for hosts that embed Spear (e.g. PyWocky's Spear pane).
+YT_BROWSER_OPTIONS = BROWSER_OPTIONS
+
+AUTH_HINT = (
+    "Tip: age-restricted / sign-in / members-only videos need cookies. "
+    "Pick the browser you're signed in to YouTube with, or set a cookies.txt path "
+    "(export it from a private window, then close that window)."
+)
+
+_AUTH_ERROR_NEEDLES = (
+    "sign in to confirm",
+    "login required",
+    "confirm your age",
+    "age-restricted",
+    "age restricted",
+    "cookies are no longer valid",
+    "members-only",
+    "join this channel",
+    "private video",
+    "inappropriate for some users",
+)
+
+
+def looks_like_auth_error(text: str) -> bool:
+    """True when yt-dlp output suggests sign-in / age-gate / cookie issues."""
+    lower = text.lower()
+    return any(needle in lower for needle in _AUTH_ERROR_NEEDLES)
+
+
+def append_ytdlp_cookie_args(
+    cmd: List[str],
+    cookies_file: str = "",
+    browser: str = NO_BROWSER,
+) -> str:
+    """Append yt-dlp login + JS-challenge args to `cmd`; return a status message.
+
+    A browser choice wins: its YouTube cookies are grabbed fresh into
+    .cookies/ (YouTube rotates them, so an old export goes stale). Otherwise a
+    cookies.txt path is validated and used. Blocking: call via asyncio.to_thread
+    from async code, since macOS may show a Keychain prompt.
+    """
+    cmd.extend(challenge_args())
+    browser = (browser or NO_BROWSER).strip().lower()
+    if browser != NO_BROWSER:
+        result = grab_browser_cookies(browser)
+        if result.ok and result.cookie_file:
+            cmd.extend(["--cookies", str(result.cookie_file)])
+            return result.message
+        # Let yt-dlp try directly as a last resort.
+        cmd.extend(["--cookies-from-browser", browser])
+        return result.message
+    if (cookies_file or "").strip():
+        result = check_cookie_file(cookies_file)
+        if result.ok and result.cookie_file:
+            cmd.extend(["--cookies", str(result.cookie_file)])
+        return result.message
+    return "No login set: only public videos will work."
 
 
 def extract_video_id(url: str) -> Optional[str]:
@@ -78,8 +143,14 @@ def download_and_filter_transcript(
         return False, f"Failed to write transcript file: {str(e)}"
 
 
-def compose_youtube_tab(last_yt_url: str = "") -> TabPane:
+def compose_youtube_tab(
+    last_yt_url: str = "",
+    auth_browser: str = NO_BROWSER,
+    cookies_file: str = "",
+) -> TabPane:
     """Generates the YouTube UI Tab Pane."""
+    if auth_browser not in {value for _, value in BROWSER_OPTIONS}:
+        auth_browser = NO_BROWSER
     return TabPane(
         "YOUTUBE",
         Label("YouTube Video URL:", classes="field-label"),
@@ -88,6 +159,32 @@ def compose_youtube_tab(last_yt_url: str = "") -> TabPane:
             placeholder="https://www.youtube.com/watch?v=...",
             id="yt-url-input",
         ),
+        # Login: pick a browser to grab cookies from, OR point at a cookies.txt
+        Horizontal(
+            Horizontal(
+                Label("Auth:", classes="half-label"),
+                Select(
+                    options=BROWSER_OPTIONS,
+                    value=auth_browser,
+                    id="yt-auth-browser",
+                    classes="half-widget",
+                    allow_blank=False,
+                ),
+                classes="half",
+            ),
+            Horizontal(
+                Label("Cookies:", classes="half-label"),
+                Input(
+                    value=cookies_file,
+                    placeholder="~/Downloads/cookies.txt",
+                    id="yt-cookies-file",
+                    classes="half-widget",
+                ),
+                classes="half",
+            ),
+            classes="row-half",
+        ),
+        Label("Login: none (public videos only)", id="yt-auth-status", classes="auth-status"),
         Horizontal(
             Label("Recode Video:", classes="col-label"),
             Checkbox(value=True, id="yt-recode-chk", classes="col-widget"),
@@ -135,14 +232,14 @@ def compose_youtube_tab(last_yt_url: str = "") -> TabPane:
             ),
             classes="row-3col",
         ),
-        Label("Start Time (HH : MM : SS) - [Leave blank for FULL video]:", classes="field-label"),
+        Label("Start Time (HH : MM : SS) - \\[Leave blank for FULL video]:", classes="field-label"),
         Horizontal(
             Input(value="", placeholder="HH", id="yt-start-h", classes="time-input", max_length=2),
             Input(value="", placeholder="MM", id="yt-start-m", classes="time-input", max_length=2),
             Input(value="", placeholder="SS", id="yt-start-s", classes="time-input", max_length=2),
             classes="time-container",
         ),
-        Label("End Time (HH : MM : SS) - [Leave blank for FULL video]:", classes="field-label"),
+        Label("End Time (HH : MM : SS) - \\[Leave blank for FULL video]:", classes="field-label"),
         Horizontal(
             Input(value="", placeholder="HH", id="yt-end-h", classes="time-input", max_length=2),
             Input(value="", placeholder="MM", id="yt-end-m", classes="time-input", max_length=2),

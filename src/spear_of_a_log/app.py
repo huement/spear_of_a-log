@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 from pathlib import Path
+from rich.markup import escape
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Container, Horizontal, Vertical
@@ -18,6 +19,13 @@ from textual.widgets import (
     Select,
     TabbedContent,
 )
+from spear_of_a_log import runtime
+from spear_of_a_log.auth import (
+    NO_BROWSER,
+    AuthResult,
+    check_cookie_file,
+    grab_browser_cookies,
+)
 from spear_of_a_log.kick import compose_kick_tab
 from spear_of_a_log.youtube import (
     compose_youtube_tab,
@@ -28,6 +36,26 @@ from spear_of_a_log.youtube import (
 # Navigates up from src/spear_of_a_log/app.py to the repo root
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 CACHE_FILE = REPO_ROOT / "kick_downloader_cache.json"
+# Bump when the dependency check changes so old caches re-verify once.
+VERIFY_VERSION = 2
+
+# yt-dlp output -> a plain-English hint shown under it in the log.
+YTDLP_HINTS = [
+    ("cookies are no longer valid",
+     "YouTube rejected these cookies (they rotate). Re-pick the browser, or re-export cookies.txt "
+     "from a private window and close that window right after."),
+    ("sign in to confirm you",
+     "YouTube wants a signed-in session. Pick the browser you're signed in with, or add a cookies.txt."),
+    ("sign in to confirm your age",
+     "Age-restricted video: needs cookies from a signed-in account."),
+    ("members-only", "Members-only video: the signed-in account must be a channel member."),
+    ("join this channel", "Members-only video: the signed-in account must be a channel member."),
+    ("private video", "Private video: the signed-in account needs access to it."),
+    ("n challenge solving failed",
+     "JS challenge solver missing. Run `uv sync` so the venv's yt-dlp, yt-dlp-ejs and deno are installed."),
+    ("no supported javascript runtime",
+     "No JS runtime found. Run `uv sync` (installs deno in the venv) or install deno/node."),
+]
 
 BANNER = """┏■◤◢◤◢◤◢◤◢◤◢■┳■■■■■■■■■■■■■■■■■■■■■■┳■◣◥◣◥◣◥◣◥◣◥■┓
 ┃▉▀▀▔▔▔▔▔▔▔▔▔┻▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔┻▔▔▔▔▔▔▔▔▔▀▀▉┃
@@ -105,11 +133,12 @@ class ALogMachineApp(App):
     .row-3col {
         height: 3;
         align: left middle;
-        margin-top: 1;
+        margin-top: 0;
     }
 
     .col-label {
         width: 18;
+        height: 3;
         text-style: bold;
         color: #00ff66;
         content-align: left middle;
@@ -118,6 +147,37 @@ class ALogMachineApp(App):
     .col-widget {
         width: 1fr;
         margin-right: 1;
+    }
+
+    .row-half {
+        height: 3;
+        margin-top: 1;
+    }
+
+    .half {
+        width: 1fr;
+        height: 3;
+        align: left middle;
+    }
+
+    .half-label {
+        width: auto;
+        height: 3;
+        content-align: left middle;
+        padding-right: 1;
+        text-style: bold;
+        color: #00ff66;
+    }
+
+    .half-widget {
+        width: 1fr;
+        margin-right: 1;
+    }
+
+    .auth-status {
+        height: 1;
+        width: 100%;
+        color: $text-muted;
     }
 
     .button-row {
@@ -155,6 +215,7 @@ class ALogMachineApp(App):
     def __init__(self):
         super().__init__()
         self.download_process = None
+        self._auth_ready = False
         self.cache = self.load_cache()
 
     def load_cache(self) -> dict:
@@ -206,7 +267,11 @@ class ALogMachineApp(App):
                 with Vertical(id="step2", classes="step-container"):
                     with TabbedContent(id="main-tabs"):
                         yield compose_kick_tab(last_kick_url)
-                        yield compose_youtube_tab(last_yt_url)
+                        yield compose_youtube_tab(
+                            last_yt_url,
+                            self.cache.get("auth_browser", NO_BROWSER),
+                            self.cache.get("cookies_file", ""),
+                        )
 
                     with Horizontal(classes="button-row"):
                         yield Button(
@@ -246,17 +311,96 @@ class ALogMachineApp(App):
                                      disabled=True)
 
     async def on_mount(self) -> None:
-        if self.cache.get("verified", False):
+        self._auth_ready = True
+        self.show_auth_summary()
+        if self.cache.get("verified") == VERIFY_VERSION:
             self.query_one(ContentSwitcher).current = "step2"
         else:
             self.run_worker(self.verify_dependencies())
+
+    # ------------------------------------------------------------------ auth
+    def set_auth_status(self, result: AuthResult | None, text: str = "") -> None:
+        lbl = self.query_one("#yt-auth-status", Label)
+        if result is None:
+            lbl.update(text)
+        elif not result.ok:
+            lbl.update(f"[bold red]✘ {result.message}[/bold red]")
+        elif not result.logged_in:
+            lbl.update(f"[bold yellow]! {result.message}[/bold yellow]")
+        else:
+            lbl.update(f"[bold green]✔ {result.message}[/bold green]")
+
+    def show_auth_summary(self) -> None:
+        browser = self.query_one("#yt-auth-browser", Select).value
+        cookie_path = self.query_one("#yt-cookies-file", Input).value.strip()
+        if browser and browser != NO_BROWSER:
+            self.set_auth_status(
+                None, f"Login: cookies from {browser} are grabbed fresh before each download.")
+        elif cookie_path:
+            self.set_auth_status(check_cookie_file(cookie_path))
+        else:
+            self.set_auth_status(None, "Login: none (public videos only)")
+
+    async def grab_cookies_worker(self, browser: str) -> None:
+        self.set_auth_status(
+            None, f"[bold yellow]Grabbing cookies from {browser}... "
+                  "(click 'Always Allow' if macOS asks for Keychain access)[/bold yellow]")
+        result = await asyncio.to_thread(grab_browser_cookies, browser)
+        self.set_auth_status(result)
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "yt-auth-browser" or not getattr(self, "_auth_ready", False):
+            return
+        browser = str(event.value)
+        if self.cache.get("auth_browser") == browser and browser != NO_BROWSER:
+            return  # initial value restored from cache; don't prompt on startup
+        self.cache["auth_browser"] = browser
+        self.save_cache()
+        if browser == NO_BROWSER:
+            self.show_auth_summary()
+        else:
+            self.run_worker(self.grab_cookies_worker(browser), exclusive=True, group="auth")
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id != "yt-cookies-file" or not getattr(self, "_auth_ready", False):
+            return
+        self.cache["cookies_file"] = event.value.strip()
+        self.save_cache()
+        if self.query_one("#yt-auth-browser", Select).value == NO_BROWSER:
+            self.show_auth_summary()
+
+    async def resolve_youtube_auth(self, log: RichLog) -> tuple[bool, list[str]]:
+        """Return (continue?, extra yt-dlp args) for the chosen login method."""
+        browser = self.query_one("#yt-auth-browser", Select).value
+        cookie_path = self.query_one("#yt-cookies-file", Input).value.strip()
+
+        if browser and browser != NO_BROWSER:
+            log.write(f"[bold yellow]Grabbing fresh YouTube cookies from {browser}...[/bold yellow]")
+            result = await asyncio.to_thread(grab_browser_cookies, str(browser))
+        elif cookie_path:
+            result = check_cookie_file(cookie_path)
+        else:
+            log.write("[dim]No login set: only public videos will work.[/dim]")
+            return True, []
+
+        self.set_auth_status(result)
+        if not result.ok:
+            log.write(f"[bold red]✘ {result.message}[/bold red]")
+            return False, []
+        if result.logged_in:
+            log.write(f"[bold green]✔ {result.message}[/bold green]")
+        else:
+            log.write(f"[bold yellow]! {result.message}[/bold yellow]")
+        return True, ["--cookies", str(result.cookie_file)]
 
     async def verify_dependencies(self) -> None:
         log = self.query_one("#log-step1", RichLog)
         await asyncio.sleep(0.5)
 
         node_path = shutil.which("node")
-        ytdlp_path = shutil.which("yt-dlp")
+        ytdlp_path = " ".join(runtime.ytdlp_base_cmd())
+        ytdlp_ver = runtime.ytdlp_version()
+        js = runtime.js_runtime()
         script_file = Path(__file__).parent / "get_m3u8.js"
         script_path = str(
             script_file.resolve()) if script_file.exists() else None
@@ -278,14 +422,29 @@ class ALogMachineApp(App):
             )
             errors = True
 
-        if ytdlp_path:
-            log.write("[bold green]✔[/bold green] yt-dlp found")
+        if ytdlp_ver:
+            log.write(f"[bold green]✔[/bold green] yt-dlp {ytdlp_ver} (project venv)")
+        elif shutil.which("yt-dlp"):
+            log.write("[bold yellow]![/bold yellow] Using yt-dlp from PATH; run `uv sync` "
+                      "for the pinned version")
         else:
-            log.write("[bold red]✘[/bold red] yt-dlp missing from PATH")
+            log.write("[bold red]✘[/bold red] yt-dlp missing (run `uv sync`)")
             errors = True
 
+        if js:
+            log.write(f"[bold green]✔[/bold green] JS runtime for YouTube challenges: {js[0]}")
+        else:
+            log.write("[bold yellow]![/bold yellow] No deno/node found: YouTube formats may "
+                      "be missing (run `uv sync`)")
+
+        if runtime.has_module("yt_dlp_ejs"):
+            log.write("[bold green]✔[/bold green] yt-dlp-ejs challenge solver installed")
+        else:
+            log.write("[bold yellow]![/bold yellow] yt-dlp-ejs missing: will fetch solver "
+                      "from GitHub at download time")
+
         if not errors:
-            self.cache["verified"] = True
+            self.cache["verified"] = VERIFY_VERSION
             self.cache["paths"] = {
                 "node": node_path,
                 "yt-dlp": ytdlp_path,
@@ -325,9 +484,10 @@ class ALogMachineApp(App):
             self.query_one(ContentSwitcher).current = "step2"
 
     async def start_download_process(self, source_tab: str) -> None:
-        ytdlp_cmd = self.cache.get("paths", {}).get("yt-dlp", "yt-dlp")
-        node_cmd = self.cache.get("paths", {}).get("node", "node")
-        cmd = [ytdlp_cmd, "--newline"]
+        node_cmd = self.cache.get("paths", {}).get("node") or "node"
+        script_path = self.cache.get("paths", {}).get("script") or str(
+            Path(__file__).parent / "get_m3u8.js")
+        cmd = [*runtime.ytdlp_base_cmd(), "--newline", *runtime.challenge_args()]
 
         is_full_video = False
         start_sec, end_sec = None, None
@@ -453,6 +613,15 @@ class ALogMachineApp(App):
                 self.query_one("#btn-finish", Button).disabled = False
                 return
 
+        if source_tab == "yt":
+            ok, auth_args = await self.resolve_youtube_auth(log)
+            if not ok:
+                log.write("[bold red]Fix the login settings and try again.[/bold red]")
+                self.query_one("#btn-cancel", Button).disabled = True
+                self.query_one("#btn-finish", Button).disabled = False
+                return
+            cmd.extend(auth_args)
+
         # Prepare Stream Target
         if source_tab == "kick":
             log.write(
@@ -460,7 +629,7 @@ class ALogMachineApp(App):
             )
             proc = await asyncio.create_subprocess_exec(
                 node_cmd,
-                "get_m3u8.js",
+                script_path,
                 url,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE)
@@ -500,7 +669,9 @@ class ALogMachineApp(App):
         self.download_process = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT)
+            stderr=asyncio.subprocess.STDOUT,
+            env=runtime.subprocess_env())
+        shown_hints: set[str] = set()
 
         pbar = self.query_one("#pbar", ProgressBar)
         lbl_status = self.query_one("#lbl-status", Label)
@@ -588,7 +759,15 @@ class ALogMachineApp(App):
                             "[bold yellow]Step: Extracting Audio...[/bold yellow]"
                         )
 
-                    log.write(f"[dim]{line}[/dim]")
+                    if "WARNING" in line or "ERROR" in line:
+                        log.write(f"[yellow]{escape(line)}[/yellow]")
+                    else:
+                        log.write(f"[dim]{escape(line)}[/dim]")
+                    lower = line.lower()
+                    for needle, hint in YTDLP_HINTS:
+                        if needle in lower and hint not in shown_hints:
+                            shown_hints.add(hint)
+                            log.write(f"[bold cyan]→ {hint}[/bold cyan]")
 
         await self.download_process.wait()
 
